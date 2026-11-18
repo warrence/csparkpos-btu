@@ -1,4 +1,5 @@
 import {postLegacyBatch,POSTING_PROTOCOL,completePostingAcknowledgment} from '../src/payments/safePosting';
+import {paReceiptPayload} from '../src/payments/paReceipts';
 import {memoryRealm,materializeReceiptLinks} from '../test-support/memoryRealm';
 const start=new Date('2026-10-05T16:00:00Z'),end=new Date('2026-10-06T16:00:00Z'),dateKey='06/10/2026';
 const receiptDate=new Date('2026-10-06T04:00:00Z');
@@ -39,8 +40,72 @@ test('non2xx conflict keeps every receipt and same request for reconciliation',a
  http.post.mockRejectedValue({response:{status:409}});const result=await post();expect(result.message).toMatch(/reconciliation/);expect(db.tables.OpReceiptHeader).toHaveLength(1);expect(db.tables.LegacyPostingOutbox).toHaveLength(1);
 });
 
-test.each(['uncertain','uploading','legacy-review'])('historical PA %s without safe outbox remains blocked, never inferred or reset',async status=>{
- db.tables.PaReceiptHeader=[{...pa(),status,uploadPayload:'prior'}];const before=JSON.stringify(db.tables.PaReceiptHeader);await expect(post()).rejects.toThrow(/unknown outcome/);expect(http.post).not.toHaveBeenCalled();expect(JSON.stringify(db.tables.PaReceiptHeader)).toBe(before);
+test('uncertain PA with a matching saved payload posts with OPN and is archived after complete acknowledgement',async()=>{
+ const row={...pa(),status:'uncertain'};
+ const savedPayload=JSON.stringify(paReceiptPayload(row));
+ row.uploadPayload=savedPayload;
+ db.tables.PaReceiptHeader=[row];
+ expect(await post()).toMatchObject({sent:2,pending:false,counts:{op:1,pa:1}});
+ const body=http.post.mock.calls[0][1];
+ expect(body.opReceipts.map(receipt=>receipt.receiptNo)).toEqual(['OP-1']);
+ expect(JSON.stringify(body.paReceipts[0])).toBe(savedPayload);
+ expect(row.status).toBe('uploaded');
+ expect(db.tables.PaReceiptHeader).toHaveLength(0);
+ expect(db.tables.OpReceiptHeader).toHaveLength(0);
+ expect(JSON.parse(db.tables.ReceiptRemovalArchive.find(archive=>archive.kind==='pa').payload)).toMatchObject({receiptNo:'PA-1',status:'uploaded'});
+ expect(db.tables.LegacyPostingOutbox).toHaveLength(0);
+});
+
+test('uploading PA without a saved payload can be posted',async()=>{
+ const row={...pa(),status:'uploading',uploadPayload:null};
+ db.tables.PaReceiptHeader=[row];
+ expect(await post()).toMatchObject({sent:2,pending:false});
+ expect(http.post.mock.calls[0][1].paReceipts.map(receipt=>receipt.receiptNo)).toEqual(['PA-1']);
+ expect(row.status).toBe('uploaded');
+});
+
+test.each(['changed payload',''])('uncertain PA with a conflicting saved payload (%j) is held for Office review',async uploadPayload=>{
+ const row={...pa(),status:'uncertain',uploadPayload};
+ db.tables.PaReceiptHeader=[row];
+ await expect(post()).rejects.toThrow(/PA receipt PA-1.*Office.*review/);
+ expect(http.post).not.toHaveBeenCalled();
+ expect(row).toMatchObject({status:'uncertain',uploadPayload});
+ expect(db.tables.LegacyPostingOutbox).toHaveLength(0);
+});
+
+test('Office 409 on an uncertain PA keeps all receipts and the outbox for review',async()=>{
+ const row={...pa(),status:'uncertain'};
+ db.tables.PaReceiptHeader=[row];
+ http.post.mockRejectedValue({response:{status:409}});
+ const result=await post();
+ expect(result).toMatchObject({sent:0,pending:true});
+ expect(result.message).toMatch(/Office already has a receipt.*Office.*review/);
+ expect(db.tables.PaReceiptHeader).toEqual([row]);
+ expect(row.status).not.toBe('uploaded');
+ expect(row.uploadedAt).toBeUndefined();
+ expect(db.tables.OpReceiptHeader).toHaveLength(1);
+ expect(db.tables.ReceiptRemovalArchive).toHaveLength(0);
+ expect(db.tables.LegacyPostingOutbox[0].payload).toBe(JSON.stringify(http.post.mock.calls[0][1]));
+});
+
+test('retry after Office 503 resends the exact saved request for an uncertain PA',async()=>{
+ db.tables.PaReceiptHeader=[{...pa(),status:'uncertain'}];
+ http.post.mockRejectedValueOnce({response:{status:503}});
+ expect(await post()).toMatchObject({sent:0,pending:true});
+ const snapshot=db.tables.LegacyPostingOutbox[0].payload;
+ expect(snapshot).toBe(JSON.stringify(http.post.mock.calls[0][1]));
+ expect(await post()).toMatchObject({sent:2,pending:false});
+ expect(JSON.stringify(http.post.mock.calls[1][1])).toBe(snapshot);
+ expect(db.tables.LegacyPostingOutbox).toHaveLength(0);
+});
+
+test.each(['legacy-review','unexpected'])('PA status %s still blocks posting without a safe outbox',async status=>{
+ const row={...pa(),status};
+ db.tables.PaReceiptHeader=[row];
+ await expect(post()).rejects.toThrow();
+ expect(http.post).not.toHaveBeenCalled();
+ expect(row.status).toBe(status);
+ expect(db.tables.LegacyPostingOutbox).toHaveLength(0);
 });
 
 test('unsupported MBill keeps itself and entire selected batch without request',async()=>{

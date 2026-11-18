@@ -59,8 +59,8 @@ test('PA success retains reprintable history, sends only legacy fields, and neve
  const {savePaReceipt}=require('../src/payments/paReceipts');let saved;mockDatabase.write(()=>{saved=savePaReceipt(mockDatabase,{receiptNo:'PA-P1-71',userName:'FIXTURE',receiptDate:new Date(2026,9,17,12),pondokId:'P1',city:'Bintulu',carNo:'TEST',paType:'C',reminderNo:''},[{paNo:'TEST1',paDate:new Date(2026,9,17),offence:'ARTICLE 8(1)',amount:15,taxAmount:0,tax:0,disAmount:3,disPercent:20,opAmount:0}]);});
  const log=jest.spyOn(console,'log').mockImplementation(()=>{});await screen().onLoadButtonPress();expect(axios.post).toHaveBeenCalledTimes(1);const payload=axios.post.mock.calls[0][1].paReceipts[0];expect(payload.items[0].amount-payload.items[0].disAmount).toBe(12);expect(payload.items[0]).not.toHaveProperty('id');expect(payload).not.toHaveProperty('lines');expect(payload).not.toHaveProperty('status');expect(saved.status).toBe('uploaded');expect(mockDatabase.objects('PaReceiptHeader')).toHaveLength(0);expect(mockDatabase.objects('PaReceiptLine')).toHaveLength(0);expect(mockDatabase.objects('ReceiptRemovalArchive')).toHaveLength(1);await screen().onLoadButtonPress();expect(axios.post).toHaveBeenCalledTimes(1);log.mockRestore();
 });
-test.each(['uncertain','uploading'])('PA %s outcome blocks blind retries of the shared legacy batch after restart',async state=>{
- mockDatabase=memoryRealm();axios.post.mockClear();mockDatabase.tables.PaReceiptHeader=[{receiptNo:'PA-OLD',receiptDate:new Date(2026,9,17,12),status:state,items:[]}];mockDatabase.tables.OpReceiptHeader=[{receiptNo:'OP-PENDING',receiptDate:new Date(2026,9,17,12),items:[]}];
+test.each(['uncertain','uploading'])('PA %s with a different saved payload holds the shared legacy batch',async state=>{
+ mockDatabase=memoryRealm();axios.post.mockClear();mockDatabase.tables.PaReceiptHeader=[{receiptNo:'PA-OLD',receiptDate:new Date(2026,9,17,12),status:state,items:[],uploadPayload:'{"receiptNo":"PA-OLD"}'}];mockDatabase.tables.OpReceiptHeader=[{receiptNo:'OP-PENDING',receiptDate:new Date(2026,9,17,12),items:[]}];
  ['CouponReceiptHeader','MBillReceiptHeader','AdviceReceiptHeader','LegacyPostingOutbox'].forEach(name=>mockDatabase.objects(name));materializeReceiptLinks(mockDatabase);const before=JSON.stringify(mockDatabase.tables);const log=jest.spyOn(console,'log').mockImplementation(()=>{});await screen().onLoadButtonPress();expect(axios.post).not.toHaveBeenCalled();expect(JSON.stringify(mockDatabase.tables)).toBe(before);log.mockRestore();
 });
 test('new-protocol PA failure retains immutable outbox and safely retries exact snapshot',async()=>{
@@ -93,8 +93,8 @@ test('daily summary counts OP/overdue OP/AN/PA notices, not headers or coupons, 
 
 test('successful AN count is still reported when historical PA holds the separate legacy batch',async()=>{
  mockDatabase=memoryRealm();axios.post.mockClear();const receiptDate=new Date(2026,9,17,12);
- mockDatabase.tables.PaReceiptHeader=[{receiptNo:'PA-HELD',receiptDate,status:'uncertain',items:[]}];
+ mockDatabase.tables.PaReceiptHeader=[{receiptNo:'PA-HELD',receiptDate,status:'uncertain',items:[],uploadPayload:'{"receiptNo":"PA-HELD"}'}];
  mockDatabase.tables.AdviceReceiptHeader=[{receiptNo:'AN-OK',receiptDate,status:'pending',items:[],postingPayload:JSON.stringify({collectionPolicyVersion:3,receiptNo:'AN-OK',items:[{opNo:'A1'},{opNo:'A2'}]})}];
  axios.post.mockResolvedValue({data:{protocolVersion:1,receipts:[{receiptNo:'AN-OK',status:'accepted',staged:true,errors:[]}]}});
- const alert=jest.spyOn(Alert,'alert');await screen().onLoadButtonPress();expect(alert).toHaveBeenCalledWith('Daily Posting',expect.stringContaining('Notices confirmed: 2 (OP 0, AN 2, PA 0).'));expect(alert).toHaveBeenCalledWith('Daily Posting',expect.stringContaining('unknown outcome'));expect(axios.post).toHaveBeenCalledTimes(1);alert.mockRestore();
+ const alert=jest.spyOn(Alert,'alert');await screen().onLoadButtonPress();expect(alert).toHaveBeenCalledWith('Daily Posting',expect.stringContaining('Notices confirmed: 2 (OP 0, AN 2, PA 0).'));expect(alert).toHaveBeenCalledWith('Daily Posting',expect.stringContaining('PA receipt PA-HELD differs from its saved upload. Ask Office to review it.'));expect(axios.post).toHaveBeenCalledTimes(1);alert.mockRestore();
 });
