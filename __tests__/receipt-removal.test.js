@@ -3,7 +3,7 @@ import {assertNoRemovedSale,nextOtherReceiptCounter} from '../src/payments/recei
 import {memoryRealm} from '../test-support/memoryRealm';
 import {receiptRemovalRows,planReceiptRemoval,removeReviewedReceipts,planReceiptRestore,restoreReviewedReceipt,assertNoRemovedNotice,markAdviceUploadAttempt} from '../src/payments/receiptRemoval';
 import {assertNewOpNotices} from '../src/payments/opReceipts';
-import {assertNewPaNotices} from '../src/payments/paReceipts';
+import {assertNewPaNotices,savePaReceipt} from '../src/payments/paReceipts';
 import {assertNewAdviceNotices} from '../src/advice/duplicates';
 const now=new Date('2026-11-10T12:00:00Z');
 function setup(){
@@ -46,16 +46,95 @@ test('new upload begun during confirmation blocks deletion',()=>{const db=setup(
 test('shared details rejected, orphan legacy records never swept away',()=>{const db=setup();db.tables.OpReceiptItem.push({opNo:'ORPHAN'});remove(db,'op');expect(db.objects('OpReceiptItem')).toEqual([{opNo:'ORPHAN'}]);const other=setup();other.tables.OpReceiptHeader.push({...other.tables.OpReceiptHeader[0],receiptNo:'OTHER'});expect(()=>remove(other,'op')).toThrow(/shared/);});
 test('unlinked scoped PA/AN detail blocks removal',()=>{const db=setup();db.tables.PaReceiptLine.push({id:'PA1:1',receiptNo:'PA1'});expect(()=>remove(db,'pa')).toThrow(/unlinked/);});
 test('archive write failure rolls entire deletion back',()=>{const db=setup(),before=JSON.stringify(db.tables),original=db.create.bind(db);db.create=(name,value,...args)=>{if(name==='ReceiptRemovalArchive'&&value.kind==='op')throw Error('disk');return original(name,value,...args);};expect(()=>remove(db)).toThrow('disk');expect(JSON.stringify(db.tables).includes('OPNOTICE')).toBe(true);expect(db.objects('ReceiptRemovalArchive')).toHaveLength(0);expect(db.objects('PaReceiptHeader')).toHaveLength(1);});
-test('removed identities remain duplicate-protected for OP PA AN',()=>{const db=setup();remove(db);expect(()=>assertNewOpNotices(db,'BTU',[{opNo:'OPNOTICE'}])).toThrow(/locally removed/);expect(()=>assertNewPaNotices(db,{city:'BTU',paType:'C'},[{paNo:'PANOTICE'}])).toThrow(/locally removed/);expect(()=>assertNewAdviceNotices(db,[{city:'BTU',noticeNo:'ANNOTICE'}])).toThrow(/locally removed/);});
-test('restore will not overwrite a newly active or orphan receipt/detail',()=>{const db=setup();remove(db,'op');const a=db.objects('ReceiptRemovalArchive').find(x=>x.kind==='op');db.tables.OpReceiptItem.push({opNo:'OPNOTICE'});expect(()=>planReceiptRestore(db,a.id)).toThrow(/already exists/);expect(db.objects('ReceiptRemovalArchive')).toHaveLength(2);});
-test('restore preserves uploaded history and does not reset it to pending',()=>{const db=setup();db.tables.PaReceiptHeader[0].status='uploaded';db.tables.PaReceiptHeader[0].uploadedAt=now;remove(db,'pa');const a=db.objects('ReceiptRemovalArchive')[0];restoreReviewedReceipt(db,planReceiptRestore(db,a.id));expect(db.objects('PaReceiptHeader')[0].status).toBe('uploaded');expect(db.objects('PaReceiptHeader')[0].uploadedAt).toEqual(now);});
-
-test('all archived receipt number series retain high-water; removed bill/coupon duplicates remain blocked',()=>{
- const db=setup();db.tables.OpReceiptHeader[0].receiptNo='OP-P1-90';db.tables.CouponReceiptHeader[0].receiptNo='CP-P1-90';db.tables.MBillReceiptHeader[0].receiptNo='MB-P1-90';
- remove(db);const profile={...db.tables.GeneralProfile[0],CouponReceiptPrefix:'CP',CouponReceiptNo:0,MBillReceiptPrefix:'MB',MBillReceiptNo:0};
- expect(nextReceiptNumber(db,profile,false).next).toBe(91);expect(nextOtherReceiptCounter(db,profile,'coupon')).toBe(91);expect(nextOtherReceiptCounter(db,profile,'mbill')).toBe(91);
+test('manually removed OP and AN notices can be collected again',()=>{
+ const db=setup();remove(db);
+ expect(()=>assertNewOpNotices(db,'BTU',[{opNo:'OPNOTICE'}])).not.toThrow();
+ expect(()=>assertNewAdviceNotices(db,[{city:'BTU',noticeNo:'ANNOTICE'}])).not.toThrow();
+});
+test.each(['C','O'])('manually removed PA notices can be saved again as type %s',paType=>{
+ const db=setup(), original=db.tables.PaReceiptHeader[0];
+ original.paType=paType;
+ remove(db,'pa');
+ const receiptNo='PA-P1-72';
+ db.write(()=>savePaReceipt(db,{receiptNo,city:'BTU',paType},[{paNo:'PANOTICE',paDate:now}]));
+ expect(db.objectForPrimaryKey('PaReceiptHeader',receiptNo).lines[0].paNo).toBe('PANOTICE');
+ expect(()=>planReceiptRestore(db,JSON.stringify(['pa','PA1']))).toThrow(/Notice PANOTICE was collected again on receipt PA-P1-72/);
+});
+test.each([
+ ['op','OpReceiptHeader','items',{opNo:' opnotice '}],
+ ['an','AdviceReceiptHeader','items',{id:'NEW|0',noticeNo:' annotice '}],
+ ['coupon','CouponReceiptHeader','items',{startingCouponNo:'C2',endingCouponNo:'C9'}],
+ ['mbill','MBillReceiptHeader','items',{mBillNo:' mb1 '}],
+])('restore rechecks active %s details written after review', (kind,table,list,item)=>{
+ const db=setup();remove(db);
+ const archive=db.objects('ReceiptRemovalArchive').find(row=>row.kind===kind);
+ const plan=planReceiptRestore(db,archive.id);
+ db.tables[table].push({receiptNo:'NEW',city:' btu ',[list]:[item]});
+ expect(()=>restoreReviewedReceipt(db,plan)).toThrow(/collected again on receipt NEW/);
+ expect(db.objectForPrimaryKey('ReceiptRemovalArchive',archive.id)).toBeDefined();
+ expect(db.objects(table).map(row=>row.receiptNo)).toEqual(['NEW']);
+});
+test.each([
+ ['coupon','CouponReceiptItem',{startingCouponNo:'C2',endingCouponNo:'C9'}],
+ ['mbill','MBillReceiptItem',{mBillNo:' mb1 ',city:'BTU'}],
+])('restore blocks re-collected %s items even without a linked receipt',(kind,table,item)=>{
+ const db=setup();remove(db);
+ db.tables[table].push(item);
+ expect(()=>planReceiptRestore(db,db.objects('ReceiptRemovalArchive').find(row=>row.kind===kind).id))
+  .toThrow(/collected again in local receipt details/);
+});
+test.each([
+ ['BTU',true],['',true],['OTHER',false],
+])('legacy PA restore checks cross-family detail with city "%s"',(city,blocked)=>{
+ const db=setup(), pa=db.tables.PaReceiptHeader[0];
+ pa.items=[{paNo:'NOTICE'}];pa.lines=[];
+ db.tables.PaReceiptItem=pa.items;db.tables.PaReceiptLine=[];
+ remove(db,'pa');
+ db.tables.AdviceReceiptItem.push({id:'NEW|0',noticeNo:' notice ',city});
+ const plan=()=>planReceiptRestore(db,JSON.stringify(['pa','PA1']));
+ if(blocked)expect(plan).toThrow(/collected again/);
+ else expect(plan).not.toThrow();
+});
+test.each(['ADMIN','administrator'])('legacy manual archives from %s never block collection',removedBy=>{
+ const db=setup();remove(db);
+ db.tables.ReceiptRemovalArchive=[
+  {kind:'pa',receiptNo:'LEGACY',removedBy,payload:JSON.stringify({city:'BTU',paType:'C',items:[{paNo:'PANOTICE'}]})},
+  {kind:'coupon',receiptNo:'LEGACY-CP',removedBy,payload:'broken'},
+  {kind:'op',receiptNo:'LEGACY-OP',removedBy,payload:'broken'},
+ ];
+ expect(()=>assertNewPaNotices(db,{city:'BTU',paType:'C'},[{paNo:'PANOTICE'}])).not.toThrow();
+ expect(()=>assertNewOpNotices(db,'BTU',[{opNo:'OPNOTICE'}])).not.toThrow();
+ expect(()=>assertNoRemovedSale(db,'coupon',null,[{startingCouponNo:'C1',endingCouponNo:'C2'}])).not.toThrow();
+});
+test('confirmed Office archives still block OP, PA, AN and sale collection',()=>{
+ const db=setup();
+ db.write(()=>{
+  for(const [kind,table] of [['op','OpReceiptHeader'],['pa','PaReceiptHeader'],['an','AdviceReceiptHeader'],['coupon','CouponReceiptHeader'],['mbill','MBillReceiptHeader']]){
+   archiveConfirmedUpload(db,kind,db.tables[table][0]);
+  }
+ });
+ expect(()=>assertNewOpNotices(db,'BTU',[{opNo:'OPNOTICE'}])).toThrow(/locally removed/);
+ expect(()=>assertNewPaNotices(db,{city:'BTU',paType:'C'},[{paNo:'PANOTICE'}])).toThrow(/locally removed/);
+ expect(()=>assertNewAdviceNotices(db,[{city:'BTU',noticeNo:'ANNOTICE'}])).toThrow(/locally removed/);
  expect(()=>assertNoRemovedSale(db,'mbill','BTU',[{mBillNo:'MB1'}])).toThrow(/locally removed/);
  expect(()=>assertNoRemovedSale(db,'coupon',null,[{startingCouponNo:'C2',endingCouponNo:'C9'}])).toThrow(/locally removed/);
+});
+test('unreadable confirmed Office evidence fails closed for notices and sales',()=>{
+ const db=setup();db.tables.ReceiptRemovalArchive=[{kind:'coupon',removedBy:'office-upload-confirmed',payload:'broken'}];
+ expect(()=>assertNoRemovedNotice(db,'op','BTU','OPNOTICE')).toThrow('Removed receipt evidence cannot be read. Ask Office to review before collecting.');
+ expect(()=>assertNoRemovedSale(db,'coupon',null,[{startingCouponNo:'C1',endingCouponNo:'C2'}])).toThrow('Removed receipt evidence is unreadable.');
+});
+test('restore will not overwrite a newly active or orphan receipt/detail',()=>{const db=setup();remove(db,'op');const a=db.objects('ReceiptRemovalArchive').find(x=>x.kind==='op');db.tables.OpReceiptItem.push({opNo:'OPNOTICE'});expect(()=>planReceiptRestore(db,a.id)).toThrow(/collected again in local receipt details/);expect(db.objects('ReceiptRemovalArchive')).toHaveLength(2);});
+test('restore preserves uploaded history and does not reset it to pending',()=>{const db=setup();db.tables.PaReceiptHeader[0].status='uploaded';db.tables.PaReceiptHeader[0].uploadedAt=now;remove(db,'pa');const a=db.objects('ReceiptRemovalArchive')[0];restoreReviewedReceipt(db,planReceiptRestore(db,a.id));expect(db.objects('PaReceiptHeader')[0].status).toBe('uploaded');expect(db.objects('PaReceiptHeader')[0].uploadedAt).toEqual(now);});
+
+test('manual archives retain the number high-water and allow bill and coupon re-collection',()=>{
+ const db=setup();db.tables.OpReceiptHeader[0].receiptNo='OP-P1-90';db.tables.CouponReceiptHeader[0].receiptNo='CP-P1-90';db.tables.MBillReceiptHeader[0].receiptNo='MB-P1-90';
+ const pa=db.tables.PaReceiptHeader[0];
+ pa.receiptNo='PA-P1-90';pa.paType='O';pa.lines[0].receiptNo=pa.receiptNo;
+ remove(db);const profile={...db.tables.GeneralProfile[0],CouponReceiptPrefix:'CP',CouponReceiptNo:0,MBillReceiptPrefix:'MB',MBillReceiptNo:0};
+ expect(nextReceiptNumber(db,profile,false).next).toBe(91);expect(nextReceiptNumber(db,profile,true).next).toBe(91);expect(nextOtherReceiptCounter(db,profile,'coupon')).toBe(91);expect(nextOtherReceiptCounter(db,profile,'mbill')).toBe(91);
+ expect(()=>assertNoRemovedSale(db,'mbill','BTU',[{mBillNo:'MB1'}])).not.toThrow();
+ expect(()=>assertNoRemovedSale(db,'coupon',null,[{startingCouponNo:'C2',endingCouponNo:'C9'}])).not.toThrow();
 });
 
 // Automatic cleanup never guesses acceptance from pending/unknown records.
@@ -88,11 +167,16 @@ test('saved unresolved outbox or known AN attempt prevents historical sweep',()=
  db.tables.LegacyPostingOutbox=[];db.tables.ReceiptUploadAttempt=[{id:JSON.stringify(['an','AN1']),receiptNo:'AN1'}];
  expect(cleanupPreviouslyUploaded(db)).toEqual({removed:0,held:2});expect(db.objects('AdviceReceiptHeader')).toHaveLength(1);
 });
-test('unknown historical uploaded PA type keeps fail-closed evidence for both compound and OP collection',()=>{
+test.each([false,true])('unknown historical PA type preserves the Office confirmation rule (%s)',confirmed=>{
  const db=setup();uploadedFixtures(db);db.tables.PaReceiptHeader[0].paType='UNKNOWN';
- remove(db,'pa'); // Explicit recoverable manual removal, never automatic acceptance inference.
+ if(confirmed)db.write(()=>archiveConfirmedUpload(db,'pa',db.tables.PaReceiptHeader[0]));
+ else remove(db,'pa');
  const a=db.objects('ReceiptRemovalArchive').find(x=>x.kind==='pa'),row=JSON.parse(a.payload),notice=row.lines[0].paNo;
- ['compound','op'].forEach(kind=>expect(()=>assertNoRemovedNotice(db,kind,row.city,notice)).toThrow(/do not collect again/));
+ for(const kind of ['compound','op']){
+  const check=()=>assertNoRemovedNotice(db,kind,row.city,notice);
+  if(confirmed)expect(check).toThrow(/do not collect again/);
+  else expect(check).not.toThrow();
+ }
 });
 test('atomic confirmed archive failure retains whole live receipt and no partial history',()=>{
  const db=setup(),before=JSON.stringify(db.tables),del=db.delete.bind(db);db.delete=x=>{del(x);throw Error('disk');};

@@ -5,7 +5,7 @@ export function reviewReceiptRemoval(view,database,selection,onDone) {
   try {
     admin(view);const plan=planReceiptRemoval(database,selection);
     const list=plan.receipts.map(row=>`${row.kind.toUpperCase()} ${row.receiptNo} — ${row.status}`).join('\n');
-    Alert.alert('Remove local receipts?',`${list}\n\nRemove ${plan.receipts.length} receipt(s) from this device’s active view and posting queue? Unposted payments will NOT be sent to Office. This does not cancel, refund or delete any Office payment. An old pending receipt may already have reached Office.\n\nA recoverable local archive and duplicate evidence will be retained. Totals/reprinting change until restored. Counters are not reset.`,[
+    Alert.alert('Remove local receipts?',`${list}\n\nRemove ${plan.receipts.length} receipt(s) from this device’s active view and posting queue? Unposted payments will NOT be sent to Office. This does not cancel, refund or delete any Office payment. An old pending receipt may already have reached Office.\n\nThe receipt number is kept on this device so it is never reused. You can collect the notices or items again after manual removal. Receipts confirmed uploaded to Office still block repeat collection. You can restore a manually removed receipt from Receipt history unless its notices or items were collected again. Counters are not reset.`,[
       {text:'Cancel',style:'cancel'},
       {text:`Remove ${plan.receipts.length} receipt(s)`,style:'destructive',onPress:()=>{try{
         admin(view);removeReviewedReceipts(database,plan,view.props.authStore.userName||'administrator');onDone();

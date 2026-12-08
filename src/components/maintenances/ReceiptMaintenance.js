@@ -163,7 +163,7 @@ export default class ReceiptMaintenance extends Component {
             </Card>
             <Card style={{width:500}}>
               <CardItem header><Text>Receipt history (not active)</Text></CardItem>
-              <CardItem><Text>Uploaded receipts are kept here only as history, not in the upload queue. Ask Office for uploaded reprints. Other locally removed receipts can be restored. Removal never cancels an Office payment.</Text></CardItem>
+              <CardItem><Text>Receipts confirmed uploaded to Office are kept here as history and still block repeat collection. Ask Office for uploaded reprints. You can collect notices or items again after manual removal. You can restore a manually removed receipt unless its notices or items were collected again. Removal never cancels an Office payment.</Text></CardItem>
               {(this.state.removedReceipts||[]).map(row=><CardItem key={row.id}>
                 <Text>{row.kind.toUpperCase()} {row.receiptNo}</Text>
                 {row.uploaded?<Text>Uploaded to Office</Text>:<Button onPress={()=>reviewReceiptRestore(this,realm,row.id,()=>this.refreshReceipts())}><Text>Restore</Text></Button>}
