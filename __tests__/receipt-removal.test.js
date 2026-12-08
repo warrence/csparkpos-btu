@@ -39,6 +39,26 @@ test('OP group includes current AN; PA group includes overdue AN and PA, without
  db.tables.AdviceReceiptHeader[0].overdue=true;expect(receiptRemovalRows(db,'pa').map(x=>x.kind)).toEqual(['an','pa']);remove(db,'pa');expect(db.objects('OpReceiptHeader')).toHaveLength(1);
 });
 test.each(['uncertain','uploading','legacy-review','unknown'])('PA %s blocked without changes',status=>{const db=setup();db.tables.PaReceiptHeader[0].status=status;expect(()=>remove(db)).toThrow(/unknown outcome/);expect(db.objects('ReceiptRemovalArchive')).toHaveLength(0);});
+const uploadedPaRemovalMessage='This PA receipt is marked uploaded (it may already be in Office). It cannot be removed here. Ask Office to reconcile it first.';
+test('manual PA removal refuses a receipt marked uploaded at review and at removal',()=>{
+ const db=setup(),selection=[{kind:'pa',receiptNo:'PA1'}];
+ const plan=planReceiptRemoval(db,selection);
+ db.tables.PaReceiptHeader[0].status='uploaded';
+ const before=JSON.stringify(db.tables);
+ expect(()=>planReceiptRemoval(db,selection)).toThrow(uploadedPaRemovalMessage);
+ expect(()=>removeReviewedReceipts(db,plan,'ADMIN')).toThrow(uploadedPaRemovalMessage);
+ expect(JSON.stringify(db.tables)).toBe(before);
+});
+test.each(['all','pa'])('manual %s group removal refuses the whole batch when a PA is marked uploaded',group=>{
+ const db=setup();
+ db.tables.AdviceReceiptHeader[0].overdue=true;
+ const selection=receiptRemovalRows(db,group),plan=planReceiptRemoval(db,selection);
+ db.tables.PaReceiptHeader[0].status='uploaded';
+ const before=JSON.stringify(db.tables);
+ expect(()=>planReceiptRemoval(db,selection)).toThrow(uploadedPaRemovalMessage);
+ expect(()=>removeReviewedReceipts(db,plan,'ADMIN')).toThrow(uploadedPaRemovalMessage);
+ expect(JSON.stringify(db.tables)).toBe(before);
+});
 test('unresolved outbox, even malformed, blocks both removal and restore',()=>{const db=setup();remove(db,'op');const a=db.objects('ReceiptRemovalArchive')[0];db.tables.LegacyPostingOutbox=[{id:'pending',payload:'broken'}];expect(()=>remove(db,'pa')).toThrow(/unresolved/);expect(()=>planReceiptRestore(db,a.id)).toThrow(/unresolved/);});
 test('durable AN attempt blocks removal even after cold restart or timeout',()=>{const db=setup();markAdviceUploadAttempt(db,[{receiptNo:'AN1'}]);expect(()=>remove(db,'op')).toThrow(/may already/);expect(db.objects('AdviceReceiptHeader')).toHaveLength(1);});
 test('changed record after confirmation rejects entire batch',()=>{const db=setup(),plan=planReceiptRemoval(db,receiptRemovalRows(db,'all'));db.tables.OpReceiptItem[0].amount=9;expect(()=>removeReviewedReceipts(db,plan,'ADMIN')).toThrow(/changed/);expect(db.objects('ReceiptRemovalArchive')).toHaveLength(0);expect(db.objects('PaReceiptHeader')).toHaveLength(1);});
@@ -125,7 +145,15 @@ test('unreadable confirmed Office evidence fails closed for notices and sales',(
  expect(()=>assertNoRemovedSale(db,'coupon',null,[{startingCouponNo:'C1',endingCouponNo:'C2'}])).toThrow('Removed receipt evidence is unreadable.');
 });
 test('restore will not overwrite a newly active or orphan receipt/detail',()=>{const db=setup();remove(db,'op');const a=db.objects('ReceiptRemovalArchive').find(x=>x.kind==='op');db.tables.OpReceiptItem.push({opNo:'OPNOTICE'});expect(()=>planReceiptRestore(db,a.id)).toThrow(/collected again in local receipt details/);expect(db.objects('ReceiptRemovalArchive')).toHaveLength(2);});
-test('restore preserves uploaded history and does not reset it to pending',()=>{const db=setup();db.tables.PaReceiptHeader[0].status='uploaded';db.tables.PaReceiptHeader[0].uploadedAt=now;remove(db,'pa');const a=db.objects('ReceiptRemovalArchive')[0];restoreReviewedReceipt(db,planReceiptRestore(db,a.id));expect(db.objects('PaReceiptHeader')[0].status).toBe('uploaded');expect(db.objects('PaReceiptHeader')[0].uploadedAt).toEqual(now);});
+test('restore preserves the uploaded status and timestamp of an older manual archive',()=>{
+ const db=setup();
+ remove(db,'pa');
+ const archive=db.tables.ReceiptRemovalArchive[0];
+ archive.payload=JSON.stringify({...JSON.parse(archive.payload),status:'uploaded',uploadedAt:now});
+ restoreReviewedReceipt(db,planReceiptRestore(db,archive.id));
+ expect(db.objects('PaReceiptHeader')[0].status).toBe('uploaded');
+ expect(db.objects('PaReceiptHeader')[0].uploadedAt).toEqual(now);
+});
 
 test('manual archives retain the number high-water and allow bill and coupon re-collection',()=>{
  const db=setup();db.tables.OpReceiptHeader[0].receiptNo='OP-P1-90';db.tables.CouponReceiptHeader[0].receiptNo='CP-P1-90';db.tables.MBillReceiptHeader[0].receiptNo='MB-P1-90';
@@ -145,6 +173,15 @@ function uploadedFixtures(db) {
  an.status='posted';an.postedAt=now;
  return {pa,an};
 }
+test('confirmed Office upload archives a PA marked uploaded',()=>{
+ const db=setup(),{pa}=uploadedFixtures(db);
+ db.write(()=>archiveConfirmedUpload(db,'pa',pa));
+ expect(db.objects('PaReceiptHeader')).toHaveLength(0);
+ expect(db.objects('PaReceiptLine')).toHaveLength(0);
+ expect(db.objects('ReceiptRemovalArchive')).toEqual([
+  expect.objectContaining({kind:'pa',receiptNo:'PA1',removedBy:'office-upload-confirmed'}),
+ ]);
+});
 test('historical PA stays for reconciliation while acknowledged posted AN leaves active lists',()=>{
  const db=setup();uploadedFixtures(db);const counters=JSON.stringify(db.tables.GeneralProfile);
  expect(cleanupPreviouslyUploaded(db)).toEqual({removed:1,held:1});
@@ -167,9 +204,10 @@ test('saved unresolved outbox or known AN attempt prevents historical sweep',()=
  db.tables.LegacyPostingOutbox=[];db.tables.ReceiptUploadAttempt=[{id:JSON.stringify(['an','AN1']),receiptNo:'AN1'}];
  expect(cleanupPreviouslyUploaded(db)).toEqual({removed:0,held:2});expect(db.objects('AdviceReceiptHeader')).toHaveLength(1);
 });
-test.each([false,true])('unknown historical PA type preserves the Office confirmation rule (%s)',confirmed=>{
- const db=setup();uploadedFixtures(db);db.tables.PaReceiptHeader[0].paType='UNKNOWN';
- if(confirmed)db.write(()=>archiveConfirmedUpload(db,'pa',db.tables.PaReceiptHeader[0]));
+test.each([false,true])('unknown PA type preserves the Office confirmation rule (%s)',confirmed=>{
+ const db=setup(),pa=db.tables.PaReceiptHeader[0];
+ pa.paType='UNKNOWN';
+ if(confirmed){pa.status='uploaded';db.write(()=>archiveConfirmedUpload(db,'pa',pa));}
  else remove(db,'pa');
  const a=db.objects('ReceiptRemovalArchive').find(x=>x.kind==='pa'),row=JSON.parse(a.payload),notice=row.lines[0].paNo;
  for(const kind of ['compound','op']){

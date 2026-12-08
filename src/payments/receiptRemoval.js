@@ -33,8 +33,12 @@ function ensureNoUnresolvedUpload(database) {
 }
 function verify(database, kind, row, confirmedUpload=false) {
   if(!confirmedUpload)ensureNoUnresolvedUpload(database);
-  if(!confirmedUpload && kind==='pa' && !['pending','uploaded'].includes(row.status||'legacy-review'))
-    throw Error('This PA upload has an unknown outcome. Ask Office to reconcile it; it cannot be removed.');
+  if(!confirmedUpload && kind==='pa') {
+    if(row.status==='uploaded')
+      throw Error('This PA receipt is marked uploaded (it may already be in Office). It cannot be removed here. Ask Office to reconcile it first.');
+    if(row.status!=='pending')
+      throw Error('This PA upload has an unknown outcome. Ask Office to reconcile it; it cannot be removed.');
+  }
   if(!confirmedUpload && kind==='an' && (database.objectForPrimaryKey('ReceiptUploadAttempt',attemptKey(row.receiptNo)) || !['pending','posted'].includes(row.status)))
     throw Error('This AN upload may already have reached Office. Reconcile it before removing it.');
   const spec=definition(kind),headers=Array.from(database.objects(spec.header));
