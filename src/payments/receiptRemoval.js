@@ -33,8 +33,12 @@ function ensureNoUnresolvedUpload(database) {
 }
 function verify(database, kind, row, confirmedUpload=false) {
   if(!confirmedUpload)ensureNoUnresolvedUpload(database);
-  if(!confirmedUpload && kind==='pa' && !['pending','uploaded'].includes(row.status||'legacy-review'))
-    throw Error('This PA upload has an unknown outcome. Ask Office to reconcile it; it cannot be removed.');
+  if(!confirmedUpload && kind==='pa') {
+    if(row.status==='uploaded')
+      throw Error('This PA receipt is marked uploaded (it may already be in Office). It cannot be removed here. Ask Office to reconcile it first.');
+    if(row.status!=='pending')
+      throw Error('This PA upload has an unknown outcome. Ask Office to reconcile it; it cannot be removed.');
+  }
   if(!confirmedUpload && kind==='an' && (database.objectForPrimaryKey('ReceiptUploadAttempt',attemptKey(row.receiptNo)) || !['pending','posted'].includes(row.status)))
     throw Error('This AN upload may already have reached Office. Reconcile it before removing it.');
   const spec=definition(kind),headers=Array.from(database.objects(spec.header));
@@ -88,6 +92,7 @@ export function removeReviewedReceipts(database, plan, actor) {
 }
 export function assertNoRemovedNotice(database, kind, city, notice) {
   Array.from(database.objects('ReceiptRemovalArchive')).forEach(record=>{
+    if(record.removedBy!=='office-upload-confirmed')return;
     let row;try{row=JSON.parse(record.payload);}catch(error){throw Error('Removed receipt evidence cannot be read. Ask Office to review before collecting.');}
     const matchingKind=record.kind===kind||(record.kind==='pa'&&['compound','op'].includes(kind)&&!['C','R','O','RO'].includes(row.paType))||(record.kind==='pa'&&kind==='op'&&['O','RO'].includes(row.paType))||
       (record.kind==='pa'&&kind==='compound'&&['C','R'].includes(row.paType));
@@ -105,12 +110,55 @@ function revive(data) {
   },{});
   return data;
 }
+const noticeFields = {op:'opNo', pa:'paNo', an:'noticeNo'};
+function citiesMatch(first,second) {
+  return !key(first)||!key(second)||key(first)===key(second);
+}
+function assertNoRecollectedItems(database,kind,row) {
+  const noticeField=noticeFields[kind];
+  const kinds=noticeField?Object.keys(noticeFields):[kind];
+  const archived=definitions[kind].children.reduce((items,[list])=>items.concat(row[list]||[]),[]);
+  const archivedField=noticeField||'mBillNo';
+  if(!archived.length)return;
+
+  for(const activeKind of kinds) {
+    const spec=definitions[activeKind];
+    const headers=Array.from(database.objects(spec.header));
+    const headersByNumber=new Map(headers.map(header=>[header.receiptNo,header]));
+    const activeField=noticeFields[activeKind]||(kind==='mbill'?'mBillNo':'startingCouponNo');
+    const check=(item,header,receiptNo)=>{
+      const city=key(item.city)||(header&&header.city);
+      const match=archived.some(old=>kind==='coupon'?couponsOverlap(old,item):
+        key(old[archivedField])===key(item[activeField])&&citiesMatch(key(old.city)||row.city,city));
+      if(match) {
+        const label=noticeField?'Notice':'Item';
+        const location=receiptNo?`on receipt ${receiptNo}`:'in local receipt details';
+        throw Error(`${label} ${item[activeField]} was collected again ${location} after this receipt was removed. Restoring it would duplicate that payment; nothing restored.`);
+      }
+    };
+    for(const [list,table,idField] of spec.children) {
+      const linked=new Map();
+      for(const header of headers) {
+        for(const item of Array.from(header[list]||[])) {
+          linked.set(item[idField],header);
+          check(item,header,header.receiptNo);
+        }
+      }
+      for(const item of Array.from(database.objects(table))) {
+        const receiptNo=item.receiptNo||(activeKind==='an'?String(item.id||'').split('|')[0]:null);
+        const header=linked.get(item[idField])||headersByNumber.get(receiptNo);
+        check(item,header,header?header.receiptNo:receiptNo);
+      }
+    }
+  }
+}
 export function planReceiptRestore(database,id) {
   ensureNoUnresolvedUpload(database);
   const record=database.objectForPrimaryKey('ReceiptRemovalArchive',id);if(!record)throw Error('Removed receipt is no longer available.');
   if(record.removedBy==='office-upload-confirmed')throw Error('This receipt was uploaded to Office. Its history is retained, but it cannot be restored to the upload queue. Ask Office for a reprint.');
   const spec=definition(record.kind);let row;try{row=JSON.parse(record.payload);}catch(e){throw Error('Removal evidence is unreadable.');}
   if(row.receiptNo!==record.receiptNo||database.objectForPrimaryKey(spec.header,record.receiptNo))throw Error('An active receipt already exists or archive identity is invalid. Nothing restored.');
+  assertNoRecollectedItems(database,record.kind,row);
   spec.children.forEach(([list,table,idField])=>(row[list]||[]).forEach(item=>{
     if(Array.from(database.objects(table)).some(x=>x[idField]===item[idField]))throw Error('A notice/detail already exists locally. Do not overwrite it; ask Office to reconcile.');
   }));
@@ -140,13 +188,17 @@ function couponRange(item) {
   const a=key(item.startingCouponNo).match(/^(.*?)(\d+)$/),b=key(item.endingCouponNo).match(/^(.*?)(\d+)$/);
   if(!a||!b||a[1]!==b[1])return null;return {prefix:a[1],start:Number(a[2]),end:Number(b[2])};
 }
+function couponsOverlap(first,second) {
+  const a=couponRange(first),b=couponRange(second);
+  return key(first.startingCouponNo)===key(second.startingCouponNo)||!a||!b||
+    (a.prefix===b.prefix&&a.start<=b.end&&b.start<=a.end);
+}
 export function assertNoRemovedSale(database,kind,city,items) {
-  Array.from(database.objects('ReceiptRemovalArchive')).filter(row=>row.kind===kind).forEach(record=>{
+  Array.from(database.objects('ReceiptRemovalArchive')).filter(row=>row.kind===kind&&row.removedBy==='office-upload-confirmed').forEach(record=>{
     let saved;try{saved=JSON.parse(record.payload);}catch(e){throw Error('Removed receipt evidence is unreadable.');}
     const matches=items.some(item=>(saved.items||[]).some(old=>{
       if(kind==='mbill')return key(item.mBillNo)===key(old.mBillNo)&&(!key(city)||!key(saved.city)||key(city)===key(saved.city));
-      const a=couponRange(item),b=couponRange(old);
-      return key(item.startingCouponNo)===key(old.startingCouponNo)||!a||!b||(a.prefix===b.prefix&&a.start<=b.end&&b.start<=a.end);
+      return couponsOverlap(item,old);
     }));
     if(matches)throw Error(`This item belongs to locally removed receipt ${record.receiptNo}. Restore or reconcile it; do not collect again.`);
   });

@@ -58,15 +58,23 @@ function prepare(database,start,end,dateKey) {
     verifySource(database,existing.body);
     return existing;
   }
-  const selectedPa=selected(database,'PaReceiptHeader',start,end);
-  if (selectedPa.some(row=>!['pending','uploaded'].includes(paUploadState(row))))
-    throw new Error('An earlier PA upload has an unknown outcome without a safe retry record. Ask the office to reconcile it; do not recollect.');
+  const paReceipts=[];
+  for (const row of selected(database,'PaReceiptHeader',start,end)) {
+    const status=paUploadState(row);
+    if (status==='uploaded') continue;
+    if (!['pending','uploading','uncertain'].includes(status))
+      throw new Error(`PA receipt ${row.receiptNo} needs Office review before posting. Do not collect payment again.`);
+    const payload=paReceiptPayload(row);
+    if (status!=='pending' && row.uploadPayload!=null && row.uploadPayload!==json(payload))
+      throw new Error(`PA receipt ${row.receiptNo} differs from its saved upload. Ask Office to review it. Do not collect payment again.`);
+    paReceipts.push(payload);
+  }
   if (selected(database,'MBillReceiptHeader',start,end).length)
     throw new Error('Miscellaneous bill upload is not supported by this office endpoint. All selected receipts are kept for review.');
   const body={postingProtocol:POSTING_PROTOCOL,
     requestId:`pos-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`,
     opReceipts:selected(database,'OpReceiptHeader',start,end).map(legacyOpReceiptPayload),
-    paReceipts:selectedPa.filter(row=>paUploadState(row)==='pending').map(paReceiptPayload),
+    paReceipts,
     couponReceipts:selected(database,'CouponReceiptHeader',start,end).map(couponPayload),mBillReceipts:[]};
   if (!receiptKeys(body).length) return null;
   // Snapshot and PA marker are committed before any network write. A crash leaves an exact retry.
@@ -99,10 +107,12 @@ export async function postLegacyBatch(database,http,server,start,end,dateKey) {
   if (!pending) return {sent:0,pending:false};
   const {record,body}=pending;
   let confirmed;
+  let posting=false;
   try {
     const capability=await http.get(`${server}/api/pondok-posting-capabilities`,{timeout:30000});
     if (!capability || !capability.data || capability.data.protocol!==POSTING_PROTOCOL || capability.data.ready!==true)
       throw new Error('Office safe-upload update is required.');
+    posting=true;
     const response=await http.post(`${server}/api/pondok-posting`,body,{timeout:30000});
     if (!completePostingAcknowledgment(response.data,body))
       throw new Error('Office did not confirm the complete saved upload.');
@@ -123,6 +133,8 @@ export async function postLegacyBatch(database,http,server,start,end,dateKey) {
   } catch(error) {
     // Includes timeout after commit, malformed 200 and local cleanup failure. Exact outbox survives.
     if (confirmed) return {sent:0,pending:true,counts:confirmed,message:'Office confirmed this upload, but local cleanup needs review. Keep all app data; do not recollect. '+error.message};
+    if (posting && body.paReceipts.length && error.response && error.response.status===409)
+      return {sent:0,pending:true,message:'Office already has a receipt with a number in this batch. Ask Office to review the saved upload. Keep all receipts and do not collect payment again.'};
     const conflict=error.response && error.response.status>=400 && error.response.status<500;
     return {sent:0,pending:true,message:conflict ?
       'Office could not confirm this batch. Saved upload retained for office reconciliation; do not recollect or clear app data.' :
